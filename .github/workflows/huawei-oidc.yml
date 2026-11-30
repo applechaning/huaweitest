@@ -1,0 +1,129 @@
+name: Huawei Cloud OIDC
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: inspect reads GitHub identity; exchange obtains Huawei credentials
+        required: true
+        default: inspect
+        type: choice
+        options:
+          - inspect
+          - exchange
+
+permissions: {}
+
+jobs:
+  authenticate:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      OIDC_MODE: ${{ inputs.mode }}
+      OIDC_AUDIENCE: sts.huaweicloud.com
+      HUAWEICLOUD_OIDC_PROVIDER_URN: ${{ vars.HUAWEICLOUD_OIDC_PROVIDER_URN }}
+      HUAWEICLOUD_AGENCY_URN: ${{ vars.HUAWEICLOUD_AGENCY_URN }}
+      HUAWEICLOUD_STS_ENDPOINT: ${{ vars.HUAWEICLOUD_STS_ENDPOINT || 'https://sts.ap-southeast-1.myhuaweicloud.com' }}
+    steps:
+      - name: Read GitHub identity and optionally exchange for Huawei credentials
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          def mask(value):
+              escaped = value.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print('::add-mask::' + escaped, flush=True)
+
+          def request_json(request):
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  try:
+                      details = json.loads(error.read())
+                      code = details.get('error_code', 'unknown')
+                  except (ValueError, AttributeError):
+                      code = 'unknown'
+                  raise SystemExit(f'HTTP {error.code}; error_code={code}')
+
+          # Only inspect non-secret identity claims; never print the complete JWT.
+          audience = os.environ['OIDC_AUDIENCE']
+          oidc_url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+          separator = '&' if '?' in oidc_url else '?'
+          oidc_url += separator + urllib.parse.urlencode({'audience': audience})
+          oidc_response = request_json(urllib.request.Request(
+              oidc_url,
+              headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']},
+          ))
+          id_token = oidc_response['value']
+          mask(id_token)
+          payload = id_token.split('.')[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+          for name in ('iss', 'aud', 'sub', 'repository', 'ref'):
+              print(f'{name}: {claims.get(name)}')
+
+          if claims.get('repository') != 'applechaning/huaweitest':
+              raise SystemExit('This template is restricted to applechaning/huaweitest.')
+          if claims.get('ref') != 'refs/heads/main':
+              raise SystemExit('Select the main branch when running this workflow.')
+          if claims.get('iss') != 'https://token.actions.githubusercontent.com' or claims.get('aud') != audience:
+              raise SystemExit('Unexpected OIDC issuer or audience.')
+
+          if os.environ['OIDC_MODE'] == 'inspect':
+              print('Identity inspection completed. Huawei STS has not been called.')
+              print('Copy the complete sub value into the Huawei agency trust policy.')
+              sys.exit(0)
+
+          provider = os.environ.get('HUAWEICLOUD_OIDC_PROVIDER_URN', '')
+          agency = os.environ.get('HUAWEICLOUD_AGENCY_URN', '')
+          if not provider or not agency:
+              raise SystemExit('Configure HUAWEICLOUD_OIDC_PROVIDER_URN and HUAWEICLOUD_AGENCY_URN in repository Variables.')
+
+          body = {
+              'duration_seconds': 3600,
+              'provider_urn': provider,
+              'agency_urn': agency,
+              'agency_session_name': 'github-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'],
+              'id_token': id_token,
+          }
+          endpoint = os.environ['HUAWEICLOUD_STS_ENDPOINT'].rstrip('/')
+          result = request_json(urllib.request.Request(
+              endpoint + '/v5/agencies/assume-with-oidc',
+              data=json.dumps(body).encode('utf-8'),
+              headers={'Content-Type': 'application/json'},
+              method='POST',
+          ))
+          credentials = result['credentials']
+          exports = {
+              'HUAWEICLOUD_SDK_AK': credentials['access_key_id'],
+              'HUAWEICLOUD_SDK_SK': credentials['secret_access_key'],
+              'HUAWEICLOUD_SDK_SECURITY_TOKEN': credentials['security_token'],
+          }
+          for value in exports.values():
+              mask(value)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as environment:
+              for name, value in exports.items():
+                  delimiter = 'OIDC_' + uuid.uuid4().hex
+                  environment.write(f'{name}<<{delimiter}\n{value}\n{delimiter}\n')
+          print('Huawei OIDC exchange succeeded.')
+          print('Assumed agency: ' + result['assumed_agency']['urn'])
+          print('Credentials expire at: ' + credentials['expiration'])
+          PY
+
+      - name: Confirm temporary credentials are available to subsequent steps
+        if: ${{ inputs.mode == 'exchange' }}
+        shell: bash
+        run: |
+          test -n "$HUAWEICLOUD_SDK_AK"
+          test -n "$HUAWEICLOUD_SDK_SK"
+          test -n "$HUAWEICLOUD_SDK_SECURITY_TOKEN"
+          echo 'All three temporary credential values are available in this job.'
