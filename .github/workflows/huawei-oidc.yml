@@ -47,7 +47,6 @@ jobs:
       SWR_ORGANIZATION: glowglobal-dev01
       SWR_IMAGE_NAME: ${{ inputs.image_name }}
       SWR_IMAGE_SOURCE: ${{ inputs.image_source }}
-      DOCKER_CONFIG: ${{ runner.temp }}/huawei-swr-docker-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Read GitHub identity and optionally exchange for Huawei credentials
         shell: bash
@@ -172,6 +171,14 @@ jobs:
               raise SystemExit('Use a simple lowercase image repository name, such as oidc-test or my-app.')
           PY
 
+      - name: Prepare Docker credential directory
+        if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SWR_DOCKER_DIR="$(mktemp -d "$RUNNER_TEMP/huawei-swr-docker.XXXXXX")"
+          printf 'DOCKER_CONFIG=%s\nSWR_DOCKER_CONFIG=%s\n' "$SWR_DOCKER_DIR" "$SWR_DOCKER_DIR" >> "$GITHUB_ENV"
+
       - name: Install Huawei SWR SDK
         if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
         shell: bash
@@ -270,4 +277,7 @@ jobs:
       - name: Remove Docker login credentials
         if: ${{ always() && (inputs.mode == 'swr-login' || inputs.mode == 'swr-push') }}
         shell: bash
-        run: rm -rf -- "$DOCKER_CONFIG"
+        run: |
+          if [ -n "${SWR_DOCKER_CONFIG:-}" ]; then
+            rm -rf -- "$SWR_DOCKER_CONFIG"
+          fi
