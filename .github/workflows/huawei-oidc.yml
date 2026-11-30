@@ -11,8 +11,17 @@ on:
         options:
           - inspect
           - exchange
+          - swr-api-test
           - swr-login
           - swr-push
+      swr_auth_api:
+        description: secret uses CreateSecret; authorizationtoken uses the enhanced API
+        required: true
+        default: secret
+        type: choice
+        options:
+          - secret
+          - authorizationtoken
       image_name:
         description: Image repository name inside glowglobal-dev01
         required: true
@@ -47,6 +56,7 @@ jobs:
       SWR_ORGANIZATION: glowglobal-dev01
       SWR_IMAGE_NAME: ${{ inputs.image_name }}
       SWR_IMAGE_SOURCE: ${{ inputs.image_source }}
+      SWR_AUTH_API: ${{ inputs.swr_auth_api }}
     steps:
       - name: Read GitHub identity and optionally exchange for Huawei credentials
         shell: bash
@@ -157,7 +167,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate SWR settings
-        if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
+        if: ${{ inputs.mode == 'swr-api-test' || inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
         shell: bash
         run: |
           python3 - <<'PY'
@@ -180,23 +190,24 @@ jobs:
           printf 'DOCKER_CONFIG=%s\nSWR_DOCKER_CONFIG=%s\n' "$SWR_DOCKER_DIR" "$SWR_DOCKER_DIR" >> "$GITHUB_ENV"
 
       - name: Install Huawei SWR SDK
-        if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
+        if: ${{ inputs.mode == 'swr-api-test' || inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
         shell: bash
         run: python3 -m pip install --quiet huaweicloudsdkswr
 
-      - name: Obtain SWR credentials and log in to Docker
-        if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
+      - name: Test SWR credential API and optionally log in to Docker
+        if: ${{ inputs.mode == 'swr-api-test' || inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
         shell: bash
         run: |
           python3 - <<'PY'
           import base64
           import os
           import subprocess
+          import sys
           from pathlib import Path
           from huaweicloudsdkcore.auth.credentials import BasicCredentials
           from huaweicloudsdkcore.exceptions.exceptions import ClientRequestException
           from huaweicloudsdkswr.v2 import (
-              SwrClient, CreateAuthorizationTokenRequest,
+              SwrClient, CreateAuthorizationTokenRequest, CreateSecretRequest,
               CreateRepoRequest, CreateRepoRequestBody,
           )
           from huaweicloudsdkswr.v2.region.swr_region import SwrRegion
@@ -216,10 +227,24 @@ jobs:
               .with_region(SwrRegion.value_of(os.environ['SWR_REGION']))
               .build()
           )
+          auth_api = os.environ['SWR_AUTH_API']
+          if auth_api == 'secret':
+              operation = 'CreateSecret'
+              api_path = '/v2/manage/utils/secret'
+          elif auth_api == 'authorizationtoken':
+              operation = 'CreateAuthorizationToken'
+              api_path = '/v2/manage/utils/authorizationtoken'
+          else:
+              raise SystemExit('Select swr_auth_api=secret or authorizationtoken.')
+          print('SWR credential API: POST https://swr-api.' + os.environ['SWR_REGION'] + '.myhuaweicloud.com' + api_path, flush=True)
           try:
-              response = client.create_authorization_token(CreateAuthorizationTokenRequest())
+              if auth_api == 'secret':
+                  request = CreateSecretRequest(projectname=os.environ['SWR_REGION'])
+                  response = client.create_secret(request)
+              else:
+                  response = client.create_authorization_token(CreateAuthorizationTokenRequest())
           except ClientRequestException as error:
-              raise SystemExit(f'SWR credential request failed: HTTP {error.status_code}; code={error.error_code}; request_id={error.request_id}')
+              raise SystemExit(f'SWR {operation} failed: HTTP {error.status_code}; code={error.error_code}; request_id={error.request_id}')
 
           registry = os.environ['SWR_REGISTRY']
           if not response.auths or registry not in response.auths:
@@ -228,6 +253,10 @@ jobs:
           username, password = base64.b64decode(encoded, validate=True).decode('utf-8').split(':', 1)
           mask(encoded)
           mask(password)
+          print('SWR ' + operation + ' succeeded; registry: ' + registry, flush=True)
+          if os.environ['OIDC_MODE'] == 'swr-api-test':
+              print('API-only test completed. No Docker login, repository creation, build, or push was performed.')
+              sys.exit(0)
           os.umask(0o077)
           Path(os.environ['DOCKER_CONFIG']).mkdir(mode=0o700, parents=True, exist_ok=True)
           subprocess.run(
