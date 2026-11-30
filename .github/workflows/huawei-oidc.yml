@@ -4,13 +4,28 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: inspect reads GitHub identity; exchange obtains Huawei credentials
+        description: Select identity inspection, STS exchange, SWR login, or image push
         required: true
         default: inspect
         type: choice
         options:
           - inspect
           - exchange
+          - swr-login
+          - swr-push
+      image_name:
+        description: Image repository name inside glowglobal-dev01
+        required: true
+        default: oidc-test
+        type: string
+      image_source:
+        description: Build a small test image, or use the repository-root Dockerfile
+        required: true
+        default: test
+        type: choice
+        options:
+          - test
+          - dockerfile
 
 permissions: {}
 
@@ -19,12 +34,20 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       id-token: write
+      contents: read
     env:
       OIDC_MODE: ${{ inputs.mode }}
       OIDC_AUDIENCE: sts.huaweicloud.com
       HUAWEICLOUD_OIDC_PROVIDER_URN: ${{ vars.HUAWEICLOUD_OIDC_PROVIDER_URN }}
       HUAWEICLOUD_AGENCY_URN: ${{ vars.HUAWEICLOUD_AGENCY_URN }}
       HUAWEICLOUD_STS_ENDPOINT: ${{ vars.HUAWEICLOUD_STS_ENDPOINT || 'https://sts.ap-southeast-1.myhuaweicloud.com' }}
+      HUAWEICLOUD_PROJECT_ID: ${{ vars.HUAWEICLOUD_PROJECT_ID }}
+      SWR_REGION: me-east-1
+      SWR_REGISTRY: swr.me-east-1.myhuaweicloud.com
+      SWR_ORGANIZATION: glowglobal-dev01
+      SWR_IMAGE_NAME: ${{ inputs.image_name }}
+      SWR_IMAGE_SOURCE: ${{ inputs.image_source }}
+      DOCKER_CONFIG: ${{ runner.temp }}/huawei-swr-docker-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Read GitHub identity and optionally exchange for Huawei credentials
         shell: bash
@@ -120,10 +143,131 @@ jobs:
           PY
 
       - name: Confirm temporary credentials are available to subsequent steps
-        if: ${{ inputs.mode == 'exchange' }}
+        if: ${{ inputs.mode != 'inspect' }}
         shell: bash
         run: |
           test -n "$HUAWEICLOUD_SDK_AK"
           test -n "$HUAWEICLOUD_SDK_SK"
           test -n "$HUAWEICLOUD_SDK_SECURITY_TOKEN"
           echo 'All three temporary credential values are available in this job.'
+
+      - name: Check out application source
+        if: ${{ inputs.mode == 'swr-push' && inputs.image_source == 'dockerfile' }}
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate SWR settings
+        if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          project = os.environ.get('HUAWEICLOUD_PROJECT_ID', '')
+          if not re.fullmatch(r'[0-9a-fA-F]{32}', project):
+              raise SystemExit('Set repository Variable HUAWEICLOUD_PROJECT_ID to the me-east-1 project ID (32 hex characters). This is not the account ID.')
+          image = os.environ['SWR_IMAGE_NAME']
+          if len(image) > 128 or not re.fullmatch(r'[a-z0-9]+(?:[._-][a-z0-9]+)*', image):
+              raise SystemExit('Use a simple lowercase image repository name, such as oidc-test or my-app.')
+          PY
+
+      - name: Install Huawei SWR SDK
+        if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
+        shell: bash
+        run: python3 -m pip install --quiet huaweicloudsdkswr
+
+      - name: Obtain SWR credentials and log in to Docker
+        if: ${{ inputs.mode == 'swr-login' || inputs.mode == 'swr-push' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          import subprocess
+          from pathlib import Path
+          from huaweicloudsdkcore.auth.credentials import BasicCredentials
+          from huaweicloudsdkcore.exceptions.exceptions import ClientRequestException
+          from huaweicloudsdkswr.v2 import (
+              SwrClient, CreateAuthorizationTokenRequest,
+              CreateRepoRequest, CreateRepoRequestBody,
+          )
+          from huaweicloudsdkswr.v2.region.swr_region import SwrRegion
+
+          def mask(value):
+              escaped = value.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print('::add-mask::' + escaped, flush=True)
+
+          credentials = BasicCredentials(
+              os.environ['HUAWEICLOUD_SDK_AK'],
+              os.environ['HUAWEICLOUD_SDK_SK'],
+              os.environ['HUAWEICLOUD_PROJECT_ID'],
+          ).with_security_token(os.environ['HUAWEICLOUD_SDK_SECURITY_TOKEN'])
+          client = (
+              SwrClient.new_builder()
+              .with_credentials(credentials)
+              .with_region(SwrRegion.value_of(os.environ['SWR_REGION']))
+              .build()
+          )
+          try:
+              response = client.create_authorization_token(CreateAuthorizationTokenRequest())
+          except ClientRequestException as error:
+              raise SystemExit(f'SWR credential request failed: HTTP {error.status_code}; code={error.error_code}; request_id={error.request_id}')
+
+          registry = os.environ['SWR_REGISTRY']
+          if not response.auths or registry not in response.auths:
+              raise SystemExit('SWR did not return credentials for the expected registry. Check the region and registry address.')
+          encoded = response.auths[registry].auth
+          username, password = base64.b64decode(encoded, validate=True).decode('utf-8').split(':', 1)
+          mask(encoded)
+          mask(password)
+          os.umask(0o077)
+          Path(os.environ['DOCKER_CONFIG']).mkdir(mode=0o700, parents=True, exist_ok=True)
+          subprocess.run(
+              ['docker', 'login', registry, '--username', username, '--password-stdin'],
+              input=password, text=True, check=True,
+          )
+
+          if os.environ['OIDC_MODE'] == 'swr-push':
+              request = CreateRepoRequest()
+              request.namespace = os.environ['SWR_ORGANIZATION']
+              request.body = CreateRepoRequestBody(
+                  repository=os.environ['SWR_IMAGE_NAME'],
+                  is_public=False,
+                  category='other',
+              )
+              try:
+                  client.create_repo(request)
+                  print('Created private image repository: ' + os.environ['SWR_IMAGE_NAME'])
+              except ClientRequestException as error:
+                  if error.status_code == 409:
+                      print('Image repository already exists; continuing without changing its settings.')
+                  else:
+                      raise SystemExit(f'SWR repository creation failed: HTTP {error.status_code}; code={error.error_code}; request_id={error.request_id}')
+          PY
+
+      - name: Build and push image to SWR
+        if: ${{ inputs.mode == 'swr-push' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE="${SWR_REGISTRY}/${SWR_ORGANIZATION}/${SWR_IMAGE_NAME}:${TAG}"
+          if [ "$SWR_IMAGE_SOURCE" = test ]; then
+            BUILD_DIR="$(mktemp -d "$RUNNER_TEMP/swr-proof.XXXXXX")"
+            trap 'rm -rf -- "$BUILD_DIR"' EXIT
+            printf 'Built by GitHub OIDC workflow. Commit: %s\n' "$GITHUB_SHA" > "$BUILD_DIR/proof.txt"
+            printf 'FROM scratch\nCOPY proof.txt /proof.txt\n' > "$BUILD_DIR/Dockerfile"
+            docker build --tag "$IMAGE" "$BUILD_DIR"
+          else
+            test -f Dockerfile || { echo 'No Dockerfile at the repository root. Choose image_source=test for the push test.'; exit 1; }
+            docker build --tag "$IMAGE" .
+          fi
+          docker push "$IMAGE"
+          printf 'Pushed image: %s\n' "$IMAGE"
+          printf '### SWR image push succeeded\n\n`%s`\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove Docker login credentials
+        if: ${{ always() && (inputs.mode == 'swr-login' || inputs.mode == 'swr-push') }}
+        shell: bash
+        run: rm -rf -- "$DOCKER_CONFIG"
